@@ -1,0 +1,14 @@
+{
+  "event_id": "019b64f0-8d7a-7c3e-8f21-9a8b7c6d5e4f",
+  "event_type": "call.succeeded",
+  "source": "llm-gateway",
+  "subject_id": "call-123",
+  "correlation_id": "corr-456",
+  "event_version": 2,
+  "occurred_at": "2026-12-24T08:00:00.123456Z",
+  "payload": {"result": "complete", "attempt": 1},
+  "route": "generation",
+  "trace_id": "trace-789",
+  "causation_id": "019b64e0-aaaa-7123-8123-456789abcdef",
+  "subject_version": 7
+}

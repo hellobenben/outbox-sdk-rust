@@ -1,0 +1,1 @@
+{"event_id":"019b64f0-8d7a-7000-8000-000000000009","event_type":"call.succeeded","source":"llm-gateway","subject_id":"call-1","correlation_id":"corr-1","event_version":1,"occurred_at":"2026-12-24T08:00:00Z","payload":{},"delivery_id":"must-not-be-in-envelope"}

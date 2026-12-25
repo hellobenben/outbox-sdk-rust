@@ -1,0 +1,36 @@
+[package]
+name = "outbox-sdk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "PostgreSQL transactional outbox and Iggy consumer SDK"
+
+[lib]
+name = "outbox_sdk"
+path = "src/lib.rs"
+
+[features]
+default = ["postgres", "iggy"]
+postgres = ["dep:sea-orm"]
+iggy = ["dep:iggy", "dep:futures-util"]
+
+[dependencies]
+async-trait = "=0.1.92"
+chrono = { version = "=0.4.46", default-features = false, features = ["clock", "std"] }
+futures-util = { version = "=0.3.34", optional = true }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+sha2 = "=0.10.9"
+thiserror = "=2.0.24"
+tokio = { version = "=1.55.0", default-features = false, features = ["macros", "rt", "sync", "time"] }
+uuid = { version = "=1.30.0", features = ["serde", "v7"] }
+sea-orm = { version = "=2.0.4", default-features = false, features = ["sqlx-postgres", "macros", "with-uuid", "with-chrono"], optional = true }
+iggy = { version = "=0.12.1-edge.1", optional = true }
+
+[dev-dependencies]
+jsonschema = { version = "=0.67.0", default-features = false }
+# The tests additionally need the mock connection and a connection runtime for the ignored live
+# PostgreSQL tests. native-tls keeps the build free of the aws-lc-sys C toolchain on the host.
+sea-orm = { version = "=2.0.4", default-features = false, features = ["sqlx-postgres", "macros", "with-uuid", "with-chrono", "mock", "runtime-tokio-native-tls"] }
+tokio = { version = "=1.55.0", default-features = false, features = ["macros", "rt-multi-thread", "sync", "time", "test-util"] }
