@@ -1,10 +1,12 @@
 //! PostgreSQL outbox persistence inside a caller-owned transaction.
 //!
 //! The producer only inserts immutable envelope rows and their denormalized identity/routing
-//! columns. It never begins, commits, or rolls back the host transaction and never performs
+//! columns plus any host-provided source. It never begins, commits, or rolls back the host transaction and never performs
 //! remote I/O. Relay-managed columns (status, retry, lease, observation, timestamps) are left to
 //! their database defaults. The host owns the transaction lifecycle and commits or rolls back
 //! exactly once.
+
+pub use crate::provenance::Source;
 
 use crate::protocol::EventEnvelope;
 use crate::routing::{Authorization, RoutingError, StaticTopology};
@@ -24,6 +26,8 @@ mod entity {
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
         pub event_id: Uuid,
+        pub traceparent: Option<String>,
+        pub tracestate: Option<String>,
         pub envelope: Vec<u8>,
         pub content_hash: Vec<u8>,
         pub event_type: String,
@@ -59,12 +63,29 @@ mod entity {
 #[derive(Debug, Clone)]
 pub struct OutboxWriter {
     topology: StaticTopology,
+    sources: BTreeMap<Uuid, Source>,
 }
 
 impl OutboxWriter {
     #[must_use]
     pub const fn new(topology: StaticTopology) -> Self {
-        Self { topology }
+        Self {
+            topology,
+            sources: BTreeMap::new(),
+        }
+    }
+
+    /// Bind sources for this transaction only, keyed independently of event bytes.
+    #[must_use]
+    pub fn with_sources(
+        mut self,
+        sources: impl IntoIterator<Item = (Uuid, Option<Source>)>,
+    ) -> Self {
+        self.sources = sources
+            .into_iter()
+            .filter_map(|(id, s)| s.map(|source| (id, source)))
+            .collect();
+        self
     }
 
     /// Writes one event through the same path as a batch.
@@ -126,7 +147,7 @@ impl OutboxWriter {
                 Some(_) => return Err(PostgresError::Conflict(*id)),
                 None => {
                     let authorization = self.topology.authorize(event)?;
-                    inserts.push(active_model(event, &authorization));
+                    inserts.push(active_model(event, &authorization, self.sources.get(id)));
                 }
             }
         }
@@ -156,8 +177,14 @@ impl OutboxWriter {
     }
 }
 
-fn active_model(event: &EventEnvelope, authorization: &Authorization) -> entity::ActiveModel {
+fn active_model(
+    event: &EventEnvelope,
+    authorization: &Authorization,
+    source: Option<&Source>,
+) -> entity::ActiveModel {
     entity::ActiveModel {
+        traceparent: Set(source.map(|s| s.parent.clone())),
+        tracestate: Set(source.and_then(|s| s.state.clone())),
         event_id: Set(event.event_id()),
         envelope: Set(event.original_bytes().to_vec()),
         content_hash: Set(event.fingerprint().to_vec()),

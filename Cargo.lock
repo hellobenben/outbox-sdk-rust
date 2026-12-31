@@ -2555,6 +2555,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "iggy",
+ "iggy_binary_protocol",
  "jsonschema",
  "sea-orm",
  "serde",

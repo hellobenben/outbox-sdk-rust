@@ -85,6 +85,11 @@ async fn isolated_pool() -> (DatabaseConnection, DatabaseConnection, String) {
     )
     .await
     .unwrap();
+    pool.execute_unprepared(include_str!(
+        "../schema/postgresql/2026-12-31_001_event_source.sql"
+    ))
+    .await
+    .unwrap();
     pool.execute_unprepared("CREATE TABLE business_parent (id uuid PRIMARY KEY)")
         .await
         .unwrap();
@@ -136,11 +141,19 @@ async fn insert_business(tx: &DatabaseTransaction, id: Uuid, valid_parent: bool)
 #[ignore = "requires OUTBOX_TEST_POSTGRES_URL for a disposable database"]
 async fn transaction_lifecycle_batch_conflicts_and_cancellation() {
     let (pool, admin, schema) = isolated_pool().await;
-    let writer = OutboxWriter::new(topology());
+    let plain = OutboxWriter::new(topology());
     let routed =
         EventEnvelope::from_bytes(include_bytes!("../fixtures/v1/valid/routed.json")).unwrap();
     let unrouted =
         EventEnvelope::from_bytes(include_bytes!("../fixtures/v1/valid/unrouted.json")).unwrap();
+
+    let first = "00-11111111111111111111111111111111-2222222222222222-01";
+    let second = "00-33333333333333333333333333333333-4444444444444444-00";
+    use outbox_sdk::postgres::Source;
+    let writer = plain.clone().with_sources([
+        (routed.event_id(), Source::new(first, Some("k=fixture"))),
+        (unrouted.event_id(), Source::new(second, None)),
+    ]);
 
     // Same ID is reused when content is identical; different content conflicts, and the rejected
     // batch leaves no rows inside the host transaction.
@@ -165,17 +178,40 @@ async fn transaction_lifecycle_batch_conflicts_and_cancellation() {
         .write_batch(&committed, &[routed.clone(), unrouted.clone()])
         .await
         .unwrap();
+    plain.write(&committed, &routed).await.unwrap();
+    assert_eq!(count(&pool, "outbox_event").await, 0);
     committed.commit().await.unwrap();
     assert_eq!(count(&pool, "outbox_event").await, 2);
     let stored = pool
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "SELECT envelope FROM outbox_event WHERE event_id = $1",
+            "SELECT envelope,traceparent,tracestate,content_hash FROM outbox_event WHERE event_id = $1",
             [routed.event_id().into()],
         ))
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(stored.try_get::<String>("", "traceparent").unwrap(), first);
+    assert_eq!(
+        stored.try_get::<String>("", "tracestate").unwrap(),
+        "k=fixture"
+    );
+    assert_eq!(
+        stored.try_get::<Vec<u8>>("", "content_hash").unwrap(),
+        routed.fingerprint()
+    );
+    assert_eq!(
+        pool.query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT count(distinct traceparent) AS total FROM outbox_event"
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i64>("", "total")
+        .unwrap(),
+        2
+    );
     assert_eq!(
         stored.try_get::<Vec<u8>>("", "envelope").unwrap(),
         routed.original_bytes()

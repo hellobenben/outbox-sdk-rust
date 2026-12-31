@@ -77,8 +77,26 @@ pub enum ProcessOutcome {
     Conflict,
 }
 
+pub type DeliveryFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ConsumerError>> + Send + 'a>>;
+
+/// Hosts instrument this future per delivery, including retries and the original commit.
+/// Scope must poll the supplied future to completion and propagate its result.
+pub trait DeliveryScope: Send + Sync {
+    fn wrap<'a>(
+        &'a self,
+        metadata: Option<&crate::source::Provenance>,
+        work: DeliveryFuture<'a>,
+    ) -> DeliveryFuture<'a>;
+    /// Inject the active handler context for derived events, never the incoming parent.
+    fn current(&self) -> Option<crate::source::Provenance> {
+        None
+    }
+}
+
 /// A consumer bound to one logical group and a static topology.
 pub struct Consumer {
+    scope: Option<Box<dyn DeliveryScope>>,
     topology: StaticTopology,
     inbox: Inbox,
     writer: OutboxWriter,
@@ -87,8 +105,14 @@ pub struct Consumer {
 
 impl Consumer {
     #[must_use]
+    pub fn with_scope(mut self, scope: impl DeliveryScope + 'static) -> Self {
+        self.scope = Some(Box::new(scope));
+        self
+    }
+    #[must_use]
     pub fn new(group: impl Into<String>, topology: StaticTopology, policy: RetryPolicy) -> Self {
         Self {
+            scope: None,
             topology: topology.clone(),
             inbox: Inbox::new(group),
             writer: OutboxWriter::new(topology),
@@ -116,109 +140,126 @@ impl Consumer {
                 continue;
             };
 
-            let delivery = DeliveryContext {
-                stream: source.stream().to_owned(),
-                topic: source.topic().to_owned(),
-                partition_id: record.partition_id,
-                source_offset: record.offset,
-            };
-
-            let event = match EventEnvelope::from_bytes(&record.payload) {
-                Ok(event) => event,
-                Err(_) => {
-                    self.quarantine(
-                        source,
-                        provider,
-                        &record,
-                        None,
-                        QuarantineReason::CorruptEnvelope,
-                        None,
-                    )
+            let work = self.deliver(source, handler, provider, &record);
+            if let Some(scope) = &self.scope {
+                scope
+                    .wrap(record.provenance.as_ref(), Box::pin(work))
                     .await?;
-                    continue;
-                }
-            };
+            } else {
+                work.await?;
+            }
+        }
+    }
 
-            if self.topology.authorize(&event).is_err() {
+    async fn deliver<S: Source, H: Handler, P: TransactionProvider>(
+        &self,
+        source: &mut S,
+        handler: &H,
+        provider: &P,
+        record: &Record<S::Position>,
+    ) -> Result<(), ConsumerError> {
+        let delivery = DeliveryContext {
+            stream: source.stream().to_owned(),
+            topic: source.topic().to_owned(),
+            partition_id: record.partition_id,
+            source_offset: record.offset,
+        };
+
+        let event = match EventEnvelope::from_bytes(&record.payload) {
+            Ok(event) => event,
+            Err(_) => {
                 self.quarantine(
                     source,
                     provider,
-                    &record,
-                    Some(&event),
-                    QuarantineReason::Unauthorized,
+                    record,
+                    None,
+                    QuarantineReason::CorruptEnvelope,
                     None,
                 )
                 .await?;
-                continue;
+                return Ok(());
             }
+        };
 
-            let mut attempts = 0u32;
-            loop {
-                let transaction = provider.begin().await?;
-                match self.process(&transaction, &delivery, &event, handler).await {
-                    Ok(ProcessOutcome::Handled | ProcessOutcome::Duplicate) => {
-                        transaction.commit().await.map_err(|_| ConsumerError::End)?;
-                        source.commit(record.position.clone()).await?;
-                        break;
-                    }
-                    Ok(ProcessOutcome::Conflict) => {
-                        transaction
-                            .rollback()
-                            .await
-                            .map_err(|_| ConsumerError::End)?;
+        if self.topology.authorize(&event).is_err() {
+            self.quarantine(
+                source,
+                provider,
+                record,
+                Some(&event),
+                QuarantineReason::Unauthorized,
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let mut attempts = 0u32;
+        loop {
+            let transaction = provider.begin().await?;
+            match self.process(&transaction, &delivery, &event, handler).await {
+                Ok(ProcessOutcome::Handled | ProcessOutcome::Duplicate) => {
+                    transaction.commit().await.map_err(|_| ConsumerError::End)?;
+                    source.commit(record.position.clone()).await?;
+                    break;
+                }
+                Ok(ProcessOutcome::Conflict) => {
+                    transaction
+                        .rollback()
+                        .await
+                        .map_err(|_| ConsumerError::End)?;
+                    self.quarantine(
+                        source,
+                        provider,
+                        record,
+                        Some(&event),
+                        QuarantineReason::Conflict,
+                        None,
+                    )
+                    .await?;
+                    break;
+                }
+                Err(HandlerError::Permanent(detail)) => {
+                    transaction
+                        .rollback()
+                        .await
+                        .map_err(|_| ConsumerError::End)?;
+                    self.quarantine(
+                        source,
+                        provider,
+                        record,
+                        Some(&event),
+                        QuarantineReason::Permanent,
+                        Some(detail),
+                    )
+                    .await?;
+                    break;
+                }
+                Err(HandlerError::Retryable(_)) => {
+                    transaction
+                        .rollback()
+                        .await
+                        .map_err(|_| ConsumerError::End)?;
+                    attempts += 1;
+                    if attempts > self.policy.max_attempts {
                         self.quarantine(
                             source,
                             provider,
-                            &record,
+                            record,
                             Some(&event),
-                            QuarantineReason::Conflict,
+                            QuarantineReason::RetryExhausted,
                             None,
                         )
                         .await?;
                         break;
                     }
-                    Err(HandlerError::Permanent(detail)) => {
-                        transaction
-                            .rollback()
-                            .await
-                            .map_err(|_| ConsumerError::End)?;
-                        self.quarantine(
-                            source,
-                            provider,
-                            &record,
-                            Some(&event),
-                            QuarantineReason::Permanent,
-                            Some(detail),
-                        )
-                        .await?;
-                        break;
-                    }
-                    Err(HandlerError::Retryable(_)) => {
-                        transaction
-                            .rollback()
-                            .await
-                            .map_err(|_| ConsumerError::End)?;
-                        attempts += 1;
-                        if attempts > self.policy.max_attempts {
-                            self.quarantine(
-                                source,
-                                provider,
-                                &record,
-                                Some(&event),
-                                QuarantineReason::RetryExhausted,
-                                None,
-                            )
-                            .await?;
-                            break;
-                        }
-                        source.rewind().await?;
-                        tokio::time::sleep(self.policy.backoff).await;
-                    }
+                    source.rewind().await?;
+                    tokio::time::sleep(self.policy.backoff).await;
                 }
             }
         }
+        Ok(())
     }
-
     /// The transactional core: inbox dedup, handler, and derived events, all in one transaction.
     /// This is separate from `run` so hosts can drive the transaction themselves and so the core
     /// can be unit-tested directly.
@@ -239,7 +280,18 @@ impl Consumer {
             DedupDecision::Conflict => Ok(ProcessOutcome::Conflict),
             DedupDecision::New => {
                 let derived = handler.handle(transaction, event).await?;
-                self.writer
+                let scoped;
+                let writer = if let Some(current) = self.scope.as_ref().and_then(|s| s.current()) {
+                    scoped = self.writer.clone().with_sources(
+                        derived
+                            .iter()
+                            .map(|e| (e.event_id(), Some(current.clone()))),
+                    );
+                    &scoped
+                } else {
+                    &self.writer
+                };
+                writer
                     .write_batch(transaction, &derived)
                     .await
                     .map_err(|error| match error {

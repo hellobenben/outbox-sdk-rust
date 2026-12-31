@@ -13,5 +13,6 @@ pub mod inbox;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 pub mod protocol;
+mod provenance;
 pub mod routing;
 pub mod source;
