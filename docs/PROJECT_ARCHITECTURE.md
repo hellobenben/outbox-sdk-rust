@@ -20,6 +20,7 @@ outbox-sdk-rust/
     lib.rs              公共入口，按 feature 挂载模块
     protocol.rs         事件信封编解码与不可变性（无 I/O）
     routing.rs          静态拓扑与精确授权（无 I/O）
+    postgres/source.rs  逐事件来源的长度、格式和重复键校验
     postgres.rs         生产端 OutboxWriter（SeaORM，宿主事务）
     inbox.rs            消费端 Inbox 去重与隔离持久化（SeaORM）
     source.rs           Broker Source 端口（Record/Source/SourceError，无 feature 依赖）
@@ -37,7 +38,7 @@ outbox-sdk-rust/
 
 C03：SDK 只定义 SQL 契约并调用 SeaORM 的集合式查询/插入，不创建存储过程或业务函数，不做逐条循环。
 
-- `outbox_event`（生产端）：唯一写入方为 `OutboxWriter::write_batch`。单条 `write` 走同一批量路径。同批先按 event_id 去重并比对原文，异内容在写库前返回 `PostgresError::Conflict`；`INSERT ... ON CONFLICT (event_id) DO NOTHING` 后复读比对，捕获并发同键异内容。SDK 只写身份/原文/路由列（`event_id, envelope, content_hash, event_type, source, subject_id, correlation_id, route, event_version, occurred_at, stream, topic`），其余 Relay/运维推进的列（`status, retry_count, version, lease_*, next_attempt_at, last_error, published_at, observation_version, reported_observation_version, created_at, updated_at`）留数据库默认值；SDK 不 commit/rollback 宿主事务。
+- `outbox_event`（生产端）：唯一写入方为 `OutboxWriter::write_batch`。单条 `write` 走同一批量路径。同批先按 event_id 去重并比对原文，异内容在写库前返回 `PostgresError::Conflict`；`INSERT ... ON CONFLICT (event_id) DO NOTHING` 后复读比对，捕获并发同键异内容。SDK 写入身份、原文、路由和可选来源列（`event_id, envelope, content_hash, event_type, source, subject_id, correlation_id, route, event_version, occurred_at, stream, topic, traceparent, tracestate`），其余 Relay/运维推进的列（`status, retry_count, version, lease_*, next_attempt_at, last_error, published_at, observation_version, reported_observation_version, created_at, updated_at`）留数据库默认值；SDK 不 commit/rollback 宿主事务。
 - `inbox_event`（消费端去重）：唯一写入方为 `Inbox::register`，键为 `(consumer, event_id)`，`content_hash` 保存 SHA-256 内容哈希。`ON CONFLICT DO NOTHING` + 冲突后复读区分 `New`/`Duplicate`/`Conflict`，同键异内容不覆盖已提交身份。
 - `inbox_exception`（消费端隔离）：唯一写入方为 `Inbox::quarantine`，键为 `(consumer, stream, topic, partition_id, source_offset, reason)`，`event_id` 允许为空以容纳无 ID 的损坏消息，`envelope`/`content_hash` 保存原始字节；按位置幂等。
 - 事务边界：生产端借用宿主 `DatabaseTransaction`；消费端通过宿主 `TransactionProvider` 开启自己的事务，`Inbox + Handler 业务写入 + 派生事件(经 OutboxWriter)` 同事务，只有该事务 commit 后才 `Source::commit(原位置)`。

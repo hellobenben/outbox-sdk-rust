@@ -10,8 +10,14 @@ schema/search_path 决定落库位置，SDK 不硬编码 schema。
 
 ## outbox_event（生产端待发事件）
 
+宿主将可写 schema 放在 search_path 首位，在原表建成后执行 `schema/postgresql/2026-12-31_001_event_source.sql`。使用 outbox-service 管理的业务库时由服务迁移统一执行，并复核角色。仅给生产者插入和验证、Relay 读取的必要权限。两个可空 text 列 traceparent 和 tracestate 分别限制为 55 和最多 512 字节。旧行保持 NULL，来源随事件删除，回退旧写入程序可保留列。
+
+宿主在进入事务前按事件 ID 收集可信 SDK 注入的值，通过 `OutboxWriter::with_sources` 生成该批次专用的写入器，沿用原单写、批写和事务方法。缺失或不合法的可选来源不阻止写入。不可使用信封 trace_id 充当父级。重放保留原行，不修改信封、内容哈希或已保存来源。
+
 ```sql
 CREATE TABLE outbox_event (
+    traceparent text,
+    tracestate text,
     event_id uuid PRIMARY KEY,
     envelope bytea NOT NULL,
     content_hash bytea NOT NULL,

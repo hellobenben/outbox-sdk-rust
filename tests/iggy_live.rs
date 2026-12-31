@@ -59,10 +59,28 @@ async fn run_scenario(
     // server starts new groups from the first or the latest message.
     let mut first = IggySource::connect(config()).await?;
 
-    producer.send(vec![IggyMessage::from_str("first")?]).await?;
+    let parent = "00-11111111111111111111111111111111-aaaaaaaaaaaaaaaa-01";
+    let first_message = IggyMessage::builder()
+        .payload(Vec::from(b"first").into())
+        .user_headers(std::collections::BTreeMap::from([
+            (
+                HeaderKey::try_from("traceparent")?,
+                HeaderValue::try_from(parent)?,
+            ),
+            (
+                HeaderKey::try_from("tracestate")?,
+                HeaderValue::try_from("x=ok")?,
+            ),
+        ]))
+        .build()?;
+    producer.send(vec![first_message]).await?;
 
     let record = poll_one(&mut first).await?;
     assert_eq!(record.payload.as_ref(), b"first");
+    assert_eq!(
+        record.provenance.as_ref().map(|s| s.fields()),
+        Some((parent, Some("x=ok")))
+    );
     first.commit(record.position).await?;
     first.shutdown().await?;
     drop(first);
@@ -80,6 +98,7 @@ async fn run_scenario(
         b"second",
         "committed offset must be durable across consumer re-connection"
     );
+    assert!(record.provenance.is_none());
     second.commit(record.position).await?;
     second.shutdown().await?;
     drop(second);

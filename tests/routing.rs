@@ -58,6 +58,7 @@ fn unknown_source_route_or_event_version_never_reaches_a_handler() {
     let no_route = EventEnvelope::from_bytes(
         &String::from_utf8(include_bytes!("../fixtures/v1/valid/routed.json").to_vec())
             .unwrap()
+            .replace("\r\n", "\n")
             .replace(",\n  \"route\": \"generation\"", "")
             .into_bytes(),
     )
@@ -121,6 +122,7 @@ fn malformed_static_names_and_snapshot_without_version_are_rejected() {
     let without_version = EventEnvelope::from_bytes(
         &String::from_utf8(include_bytes!("../fixtures/v1/valid/routed.json").to_vec())
             .unwrap()
+            .replace("\r\n", "\n")
             .replace(",\n  \"subject_version\": 7", "")
             .into_bytes(),
     )

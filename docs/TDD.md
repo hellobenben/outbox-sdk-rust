@@ -63,3 +63,7 @@
 - Green: added `IggySource::shutdown()` (`IggyConsumer::shutdown`, leaving the group and flushing offsets; `SourceError::Close`), called before reconnecting in the test. Rerun: 1 passed, 0 failed (0.28s); the test deletes its stream afterward.
 - Verification: `cargo fmt --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, `cargo build --locked`, `cargo test --locked` (all suites), and `cargo check --locked` for `--no-default-features`, `--features postgres`, `--features iggy` all pass.
 - Not covered: hard-interrupt recovery and the Go client live round-trip in task 2.1, and the Relay send-ack path (outside this library).
+
+## 逐事件来源
+
+tests/postgres.rs 最初缺少 Source 和 OutboxWriter::with_sources，编译失败。附加不可变宿主来源后通过编译，但原表首次写入失败。新迁移后，使用一次性 PostgreSQL 和 OUTBOX_TEST_POSTGRES_URL 运行 cargo test --locked --offline --no-default-features --features postgres --test postgres -- --ignored 通过。验证混批、相同 ID 重放、冲突、回滚、正文及内容哈希。malformed_carrier_has_no_source 单元测试验证重复状态键和零 ID。

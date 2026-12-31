@@ -77,7 +77,7 @@ three tables (`outbox_sdk::postgres::REQUIRED_TABLES`):
 
 | Table | Written by | Purpose |
 | --- | --- | --- |
-| `outbox_event` | `OutboxWriter::write` / `write_batch` | Pending events. Only identity/raw/routing columns are written by the SDK; Relay owns status/lease/observation columns. |
+| `outbox_event` | `OutboxWriter::write` / `write_batch` | Pending events. Identity, raw bytes, routing and optional source columns are written by the SDK; Relay owns status/lease/observation columns. |
 | `inbox_event` | `Inbox::register` (inside `Consumer::process`) | Dedup keyed by `(consumer, event_id)`. |
 | `inbox_exception` | `Inbox::quarantine` (via `Consumer`) | Isolated deliveries keyed by `(consumer, stream, topic, partition_id, source_offset, reason)`. |
 
@@ -268,9 +268,9 @@ async fn create_order(
 - Other errors: `PostgresError::Routing(RoutingError)` for unauthorized/invalid
   topology mappings, `PostgresError::Database(&'static str)` for PostgreSQL
   failures (driver details are intentionally hidden).
-- Only identity/raw/routing columns are written: `event_id`, `envelope`,
+- Identity, raw bytes, routing and optional source columns are written: `event_id`, `envelope`,
   `content_hash`, `event_type`, `source`, `subject_id`, `correlation_id`,
-  `route`, `event_version`, `occurred_at`, `stream`, `topic`. Relay status/lease
+  `route`, `event_version`, `occurred_at`, `stream`, `topic`, `traceparent`, `tracestate`. Relay status/lease
   columns stay at database defaults.
 
 Publishing to Iggy/Relay workers is a separate deployable process and is not
@@ -627,3 +627,9 @@ and [docs/TDD.md](docs/TDD.md) for details and test evidence.
 - [docs/PROJECT_ARCHITECTURE.md](docs/PROJECT_ARCHITECTURE.md) — module layout, feature boundaries and verification notes.
 - [docs/TDD.md](docs/TDD.md) — red/green/refactor development records.
 - [schemas/v1/event-envelope.schema.json](schemas/v1/event-envelope.schema.json) — vendored v1 envelope JSON Schema.
+
+## Consumer propagation
+
+Custom Source implementations must populate Record.provenance with the validated carrier or None. IggySource reads the original header entries before map conversion and retains the original checkpoint. Missing, duplicated, malformed and oversized fields do not reject a message.
+
+Use Consumer::with_scope with a host DeliveryScope. Its wrap method instruments the supplied future per delivery, including retries and the original commit. Poll the supplied future to completion and return its result. Implement current to inject the active handler context for derived events. Keep the scope local to the future and never hold thread-local guards across await. Direct process callers own the scope and transaction. Envelope bytes, deduplication and offsets are unchanged.

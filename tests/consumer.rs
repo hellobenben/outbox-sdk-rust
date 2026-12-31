@@ -155,7 +155,22 @@ struct MockProvider {
 #[async_trait]
 impl TransactionProvider for MockProvider {
     async fn begin(&self) -> Result<DatabaseTransaction, ConsumerError> {
+        ACTIVE.with(|value| assert_eq!(value, PARENT));
         self.db.begin().await.map_err(|_| ConsumerError::Begin)
+    }
+}
+
+const PARENT: &str = "00-11111111111111111111111111111111-aaaaaaaaaaaaaaaa-01";
+tokio::task_local! { static ACTIVE: String; }
+struct TestScope;
+impl outbox_sdk::consumer::DeliveryScope for TestScope {
+    fn wrap<'a>(
+        &'a self,
+        metadata: Option<&outbox_sdk::postgres::Source>,
+        work: outbox_sdk::consumer::DeliveryFuture<'a>,
+    ) -> outbox_sdk::consumer::DeliveryFuture<'a> {
+        let parent = metadata.unwrap().fields().0.to_owned();
+        Box::pin(ACTIVE.scope(parent, work))
     }
 }
 
@@ -165,6 +180,7 @@ fn record(payload: &[u8], partition_id: u32, offset: u64) -> Record<Position> {
         offset,
         payload: payload.to_vec().into_boxed_slice(),
         position: Position(partition_id, offset),
+        provenance: outbox_sdk::postgres::Source::new(PARENT, None),
     }
 }
 
@@ -175,12 +191,13 @@ async fn run_for(
     policy: RetryPolicy,
     group: &str,
 ) {
-    let consumer = Consumer::new(group.to_owned(), topology(), policy);
+    let consumer = Consumer::new(group.to_owned(), topology(), policy).with_scope(TestScope);
     let _ = tokio::time::timeout(
         Duration::from_millis(200),
         consumer.run(source, handler, provider),
     )
     .await;
+    assert!(ACTIVE.try_with(|_| ()).is_err());
 }
 
 #[tokio::test]

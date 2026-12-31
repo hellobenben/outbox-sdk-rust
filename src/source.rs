@@ -2,6 +2,7 @@
 //! Kept independent of the `postgres` feature so broker adapters such as the Iggy source can be
 //! compiled and tested without the PostgreSQL inbox/outbox modules.
 
+pub use crate::provenance::Source as Provenance;
 use async_trait::async_trait;
 
 /// A single record delivered by a broker partition, with its durable position.
@@ -11,6 +12,7 @@ pub struct Record<P> {
     pub offset: u64,
     pub payload: Box<[u8]>,
     pub position: P,
+    pub provenance: Option<Provenance>,
 }
 
 /// Broker operations for one assigned partition. The host owns connect, join, and disconnect;

@@ -228,9 +228,23 @@ impl Inbox {
             created_at: NotSet,
             resolved_at: NotSet,
         };
+        // The generated exception_id is never reused on replay. Deduplicate on
+        // the unique broker position and reason, without requesting a new ID.
+        use inbox_exception_entity::Column as C;
         inbox_exception_entity::Entity::insert(model)
-            .on_conflict_do_nothing()
-            .exec(connection)
+            .on_conflict(
+                sea_orm::sea_query::OnConflict::columns([
+                    C::Consumer,
+                    C::Stream,
+                    C::Topic,
+                    C::PartitionId,
+                    C::SourceOffset,
+                    C::Reason,
+                ])
+                .do_nothing()
+                .to_owned(),
+            )
+            .exec_without_returning(connection)
             .await
             .map_err(|_| InboxError::Database)?;
         Ok(())

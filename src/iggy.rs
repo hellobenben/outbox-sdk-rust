@@ -4,6 +4,7 @@
 //! polls, commits, and rewinds an already-built consumer, so durable offset persistence is the
 //! broker's `commit` operation rather than a local buffer.
 
+use crate::source::Provenance;
 use crate::source::{Record, Source, SourceError};
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -11,7 +12,40 @@ use iggy::prelude::{
     Checkpoint, Client, ClientWrapper, CommitPolicy, IggyClient, IggyConsumer, PollOptions,
     PollingStrategy, TcpClient,
 };
+use iggy_binary_protocol::WireUserHeaders;
 use std::time::Duration;
+
+fn from_entries<'a>(
+    entries: impl IntoIterator<Item = (u8, &'a [u8], u8, &'a [u8])>,
+) -> Option<Provenance> {
+    const STRING: u8 = 2;
+    let (mut parent, mut state) = (None, None);
+    for (kt, key, vt, value) in entries {
+        let slot = if key.eq_ignore_ascii_case(b"traceparent") {
+            &mut parent
+        } else if key.eq_ignore_ascii_case(b"tracestate") {
+            &mut state
+        } else {
+            continue;
+        };
+        if kt != STRING || vt != STRING || !(1..=255).contains(&value.len()) || slot.is_some() {
+            return None;
+        }
+        *slot = Some(std::str::from_utf8(value).ok()?);
+    }
+    Provenance::new(parent?, state)
+}
+
+#[test]
+fn ambiguous_headers_are_ignored() {
+    let p = "00-11111111111111111111111111111111-aaaaaaaaaaaaaaaa-01";
+    let header = (2, b"traceparent".as_slice(), 2, p.as_bytes());
+    assert!(from_entries([header]).is_some());
+    assert!(from_entries([header, header]).is_none());
+    assert!(from_entries([header, (2, b"TraceParent", 2, p.as_bytes())]).is_none());
+    assert!(from_entries([header, (2, b"tracestate", 1, b"x=1")]).is_none());
+    assert!(from_entries([header, (2, b"tracestate", 2, b"x=1,x=2")]).is_none());
+}
 
 /// Host-injected Iggy connection settings. No defaults are applied implicitly.
 #[derive(Debug, Clone)]
@@ -98,6 +132,17 @@ impl Source for IggySource {
             offset: checkpoint.offset(),
             payload: message.message.payload.to_vec().into_boxed_slice(),
             position: checkpoint,
+            provenance: message
+                .message
+                .user_headers
+                .and_then(|raw| WireUserHeaders::from_bytes(raw).ok())
+                .and_then(|headers| {
+                    from_entries(
+                        headers
+                            .iter()
+                            .map(|e| (e.key_kind.0, e.key, e.value_kind.0, e.value)),
+                    )
+                }),
         }))
     }
 
